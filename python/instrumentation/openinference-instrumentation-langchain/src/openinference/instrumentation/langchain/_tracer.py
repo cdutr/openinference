@@ -166,6 +166,17 @@ class OpenInferenceTracer(BaseTracer):
         self.run_map[str(run.id)] = run
         if context_api.get_value(_SUPPRESS_INSTRUMENTATION_KEY):
             return
+        # We can't use real time because the handler may be
+        # called in a background thread.
+        start_time_utc_nano = _as_utc_nano(run.start_time)
+        # Parent lookup, span creation, and span storage are kept in a single lock
+        # acquisition to prevent a race condition where a concurrent _start_trace for a
+        # child run looks up the parent between the two acquisitions, finds nothing, and
+        # falls back to an empty context — producing a root span instead of a correctly
+        # nested one. This is particularly visible with LangGraph, where
+        # AsyncBackgroundExecutor.submit() creates a new asyncio task per node using
+        # copy_context(), giving each node an ambient OTel context that does not carry
+        # the parent span if _start_trace hasn't stored it yet.
         with self._lock:
             parent_context = (
                 trace_api.set_span_in_context(parent)
@@ -173,23 +184,18 @@ class OpenInferenceTracer(BaseTracer):
                 and (parent := self._spans_by_run.get(parent_run_id))
                 else (context_api.Context() if self._separate_trace_from_runtime_context else None)
             )
-        # We can't use real time because the handler may be
-        # called in a background thread.
-        start_time_utc_nano = _as_utc_nano(run.start_time)
-        span = self._tracer.start_span(
-            name=run.name,
-            context=parent_context,
-            start_time=start_time_utc_nano,
-        )
-
-        # The following line of code is commented out to serve as a reminder that in a system
-        # of callbacks, attaching the context can be hazardous because there is no guarantee
-        # that the context will be detached. An error could happen between callbacks leaving
-        # the context attached forever, and all future spans will use it as parent. What's
-        # worse is that the error could have also prevented the span from being exported,
-        # leaving all future spans as orphans. That is a very bad scenario.
-        # token = context_api.attach(context)
-        with self._lock:
+            span = self._tracer.start_span(
+                name=run.name,
+                context=parent_context,
+                start_time=start_time_utc_nano,
+            )
+            # The following line of code is commented out to serve as a reminder that in a system
+            # of callbacks, attaching the context can be hazardous because there is no guarantee
+            # that the context will be detached. An error could happen between callbacks leaving
+            # the context attached forever, and all future spans will use it as parent. What's
+            # worse is that the error could have also prevented the span from being exported,
+            # leaving all future spans as orphans. That is a very bad scenario.
+            # token = context_api.attach(context)
             self._spans_by_run[run.id] = span
 
     @audit_timing  # type: ignore
